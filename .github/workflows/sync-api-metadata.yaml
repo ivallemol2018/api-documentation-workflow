@@ -1,0 +1,276 @@
+name: Sync API Metadata
+
+on:
+  workflow_dispatch:
+    inputs:
+      api_style:
+        description: "Tipo de API a procesar (valor de la custom property api_style)"
+        required: true
+        default: "rest"
+
+      repository_name:
+        description: "Opcional: procesar solo este repositorio (vacío = todos; tiene prioridad sobre api_type)"
+        required: false
+        default: ""
+
+      api_type:
+        description: "Tipo de API (prefijo del repositorio). all = todos"
+        required: false
+        type: choice
+        default: all
+        options:
+          - all
+          - business
+          - channel
+          - private
+          - core
+          - data
+
+      publish_metadata:
+        description: "Subir design/metadata.yaml a la rama design de cada repositorio (true/false)"
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  sync-metadata:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: python -m pip install pyyaml pandas openpyxl
+
+      - name: Generar inventario JSON desde Excel
+        run: |
+          set -euo pipefail
+
+          # Evita validar el JSON versionado si la conversión no llega a escribir
+          rm -f .github/scripts/data/report_inventory_apis.json
+
+          python .github/scripts/reports/transform_excel_to_json.py \
+            -i 'Inventario_APIs_BCP.xlsx' \
+            --header-row 2 \
+            --normalize-keys \
+            -o report_inventory_apis.json
+
+          # El script escribe [] y termina con éxito si falla la conversión
+          jq -e 'length > 0' .github/scripts/data/report_inventory_apis.json >/dev/null \
+            || { echo "::error::El inventario JSON quedó vacío o inválido"; exit 1; }
+
+      - name: Crear token GitHub App
+        id: create-token
+        uses: BCP-APIs/bcp-create-github-app-token-action@v1
+        with:
+          app-id: ${{ vars.GH_APP_ID_API_DOCUMENTATION }}
+          private-key: ${{ secrets.GH_APP_PK_API_DOCUMENTATION }}
+          organization: ${{ github.repository_owner }}
+
+      - name: Obtener repositorios y generar metadata
+        env:
+          GH_TOKEN: ${{ steps.create-token.outputs.token }}
+          ORG: ${{ github.repository_owner }}
+          TARGET_API_STYLE: ${{ inputs.api_style }}
+          TARGET_REPOSITORY: ${{ inputs.repository_name }}
+          TARGET_API_TYPE: ${{ inputs.api_type }}
+          MAX_PARALLEL: "5"
+          OUTPUT_DIR: ${{ runner.temp }}/api-metadata
+        run: |
+
+          set -uo pipefail
+
+          mkdir -p "$OUTPUT_DIR"
+          rm -rf "$OUTPUT_DIR/results" "$OUTPUT_DIR/logs"
+
+          list_repositories() {
+            if [ -n "${TARGET_REPOSITORY:-}" ]; then
+              echo "$TARGET_REPOSITORY"
+            else
+              gh api \
+                --paginate \
+                "orgs/$ORG/repos?per_page=100" \
+                --jq '.[].name' \
+                | if [ -n "${TARGET_API_TYPE:-}" ] && [ "$TARGET_API_TYPE" != "all" ]; then
+                    awk -v prefix="$TARGET_API_TYPE-" 'index($0, prefix) == 1'
+                  else
+                    cat
+                  fi
+            fi
+          }
+
+          export GH_TOKEN ORG TARGET_API_STYLE OUTPUT_DIR
+
+          echo "Organización: $ORG"
+          echo "Tipo de API objetivo (api_style): $TARGET_API_STYLE"
+          echo "Filtro api_type: ${TARGET_API_TYPE:-all}"
+          echo "Ejecuciones en paralelo: $MAX_PARALLEL"
+
+          list_repositories \
+            | xargs -r -n 1 -P "$MAX_PARALLEL" \
+                bash .github/scripts/inventory/process-repository.sh
+
+          # Logs agrupados por repositorio, en orden estable
+          for LOG in "$OUTPUT_DIR"/logs/*.log; do
+            [ -f "$LOG" ] || continue
+            echo "::group::$(basename "$LOG" .log)"
+            cat "$LOG"
+            echo "::endgroup::"
+          done
+
+          ALL_RESULTS=$(cat "$OUTPUT_DIR"/results/*.json 2>/dev/null | jq -s '.')
+
+          count_status() {
+            echo "$ALL_RESULTS" | jq --arg status "$1" '[.[] | select(.status == $status)] | length'
+          }
+
+          TOTAL_COUNT=$(echo "$ALL_RESULTS" | jq 'length')
+          SUCCESS_COUNT=$(count_status success)
+          SKIPPED_COUNT=$(count_status skipped)
+          FAILED_COUNT=$(count_status failed)
+
+          echo "$ALL_RESULTS" | jq '[.[] | select(.status == "failed") | {repository, title, reason}] | sort_by(.repository)' \
+            > "$OUTPUT_DIR/failed-repos.json"
+
+          echo ""
+          echo "=================================================="
+          echo "RESUMEN"
+          echo "=================================================="
+          echo "Repositorios encontrados    : $TOTAL_COUNT"
+          echo "Metadata generada           : $SUCCESS_COUNT"
+          echo "Repositorios omitidos       : $SKIPPED_COUNT"
+          echo "Repositorios con error      : $FAILED_COUNT"
+
+          if [ "$FAILED_COUNT" -gt 0 ]; then
+            echo ""
+            echo "Repositorios con error:"
+            jq -r '.[] | "- \(.repository) [\(.title // "")]: \(.reason)"' "$OUTPUT_DIR/failed-repos.json"
+          fi
+
+          # Títulos del inventario que ningún repositorio procesado con éxito cubrió
+          echo "$ALL_RESULTS" > "$OUTPUT_DIR/all-results.json"
+          python - <<'PY'
+          import json, os, unicodedata
+
+          def norm(value):
+              text = unicodedata.normalize("NFKD", str(value or "").strip())
+              return "".join(c for c in text if not unicodedata.combining(c)).casefold()
+
+          out = os.environ["OUTPUT_DIR"]
+          inventory = json.load(open(".github/scripts/data/report_inventory_apis.json", encoding="utf-8"))
+          results = json.load(open(f"{out}/all-results.json", encoding="utf-8"))
+          matched = {norm(r.get("title")) for r in results if r.get("status") == "success"}
+          unmatched = [
+              {"n": r.get("n"), "title": r.get("nombreDelApi"), "estado": r.get("estado")}
+              for r in inventory if norm(r.get("nombreDelApi")) not in matched
+          ]
+          json.dump(unmatched, open(f"{out}/unmatched-inventory-titles.json", "w", encoding="utf-8"), ensure_ascii=False, indent=2)
+          print(f"Títulos del inventario sin procesar: {len(unmatched)} de {len(inventory)}")
+          PY
+          rm -f "$OUTPUT_DIR/all-results.json"
+
+          rm -rf "$OUTPUT_DIR/results" "$OUTPUT_DIR/logs"
+
+      - name: Subir metadata a la rama design
+        if: ${{ inputs.publish_metadata }}
+        env:
+          GH_TOKEN: ${{ steps.create-token.outputs.token }}
+          ORG: ${{ github.repository_owner }}
+          OUTPUT_DIR: ${{ runner.temp }}/api-metadata
+        run: |
+
+          set -uo pipefail
+
+          BRANCH="design"
+          TARGET_PATH="design/metadata.yaml"
+          COMMIT_MESSAGE="docs(design): synchronize API metadata from inventory"
+          PUBLISH_LOG="$OUTPUT_DIR/publish-failed.jsonl"
+
+          PUBLISHED_COUNT=0
+          UNCHANGED_COUNT=0
+          FAILED_COUNT=0
+          : > "$PUBLISH_LOG"
+
+          shopt -s nullglob
+
+          for FILE in "$OUTPUT_DIR"/*.yaml
+          do
+            REPO=$(basename "$FILE" .yaml)
+
+            echo ""
+            echo "=================================================="
+            echo "Publicando metadata en $ORG/$REPO ($BRANCH:$TARGET_PATH)"
+
+            NEW_CONTENT=$(base64 -w0 "$FILE")
+
+            EXISTING=$(
+              gh api "repos/$ORG/$REPO/contents/$TARGET_PATH?ref=$BRANCH" 2>/dev/null || true
+            )
+            SHA=$(echo "$EXISTING" | jq -r '.sha // empty' 2>/dev/null || true)
+
+            if [ -n "$SHA" ]; then
+              CURRENT_CONTENT=$(echo "$EXISTING" | jq -r '.content' | tr -d '\n')
+
+              if [ "$CURRENT_CONTENT" = "$NEW_CONTENT" ]; then
+                echo "⏭️ Sin cambios: metadata.yaml ya está actualizado"
+                UNCHANGED_COUNT=$((UNCHANGED_COUNT+1))
+                continue
+              fi
+            fi
+
+            ARGS=(
+              --method PUT
+              "repos/$ORG/$REPO/contents/$TARGET_PATH"
+              -f message="$COMMIT_MESSAGE"
+              -f content="$NEW_CONTENT"
+              -f branch="$BRANCH"
+            )
+
+            if [ -n "$SHA" ]; then
+              ARGS+=(-f sha="$SHA")
+            fi
+
+            if RESULT=$(gh api "${ARGS[@]}" 2>&1)
+            then
+              echo "✅ Metadata publicada"
+              PUBLISHED_COUNT=$((PUBLISHED_COUNT+1))
+            else
+              REASON=$(echo "$RESULT" | tail -n 1)
+              echo "❌ Error publicando metadata: $REASON"
+              FAILED_COUNT=$((FAILED_COUNT+1))
+              jq -nc --arg repository "$REPO" --arg reason "Publicación en $BRANCH: $REASON" \
+                '{repository: $repository, reason: $reason}' >> "$PUBLISH_LOG"
+            fi
+          done
+
+          FAILED_FILE="$OUTPUT_DIR/failed-repos.json"
+          [ -f "$FAILED_FILE" ] || echo '[]' > "$FAILED_FILE"
+
+          PUBLISH_FAILURES=$(jq -s '.' "$PUBLISH_LOG")
+          jq --argjson publish "$PUBLISH_FAILURES" '. + $publish' "$FAILED_FILE" > "$FAILED_FILE.tmp" \
+            && mv "$FAILED_FILE.tmp" "$FAILED_FILE"
+          rm -f "$PUBLISH_LOG"
+
+          echo ""
+          echo "=================================================="
+          echo "RESUMEN DE PUBLICACIÓN"
+          echo "=================================================="
+          echo "Publicadas                  : $PUBLISHED_COUNT"
+          echo "Sin cambios                 : $UNCHANGED_COUNT"
+          echo "Con error                   : $FAILED_COUNT"
+
+      - name: Publicar metadata generada
+        uses: actions/upload-artifact@v4
+        with:
+          name: api-metadata
+          path: ${{ runner.temp }}/api-metadata
+          if-no-files-found: warn
