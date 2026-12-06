@@ -70,7 +70,7 @@ jobs:
 
       - name: Crear token GitHub App
         id: create-token
-        uses: ivallemol2018/create-github-app-token-action@v1
+        uses: ivallemol2018/create-github-app-token-action@main
         with:
           app-id: ${{ vars.GH_APP_ID_API_DOCUMENTATION }}
           private-key: ${{ secrets.GH_APP_PK_API_DOCUMENTATION }}
