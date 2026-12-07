@@ -29,21 +29,25 @@ trap '[ -f "$RESULTS_DIR/$REPO.json" ] || write_result failed "Error inesperado 
 
 echo "Procesando repositorio: $REPO"
 
-if ! PROPERTIES=$(gh api "repos/$ORG/$REPO/properties/values" 2>&1); then
-  REASON="No se pudieron leer las custom properties: $(echo "$PROPERTIES" | tail -n 1)"
-  echo "❌ $REASON"
-  write_result failed "$REASON"
-  exit 0
-fi
+#if ! PROPERTIES=$(gh api "repos/$ORG/$REPO/properties/values" 2>&1); then
+#  REASON="No se pudieron leer las custom properties: $(echo "$PROPERTIES" | tail -n 1)"
+#  echo "❌ $REASON"
+#  write_result failed "$REASON"
+#  exit 0
+#fi
 
-get_property() {
-  echo "$PROPERTIES" | jq -r --arg name "$1" \
-    '.[] | select(.property_name==$name) | .value // empty'
-}
+#get_property() {
+#  echo "$PROPERTIES" | jq -r --arg name "$1" \
+#    '.[] | select(.property_name==$name) | .value // empty'
+#}
 
-API_STYLE=$(get_property "api_style")
-API_TYPE=$(get_property "api_type")
-API_EXPOSURE=$(get_property "api_exposure")
+#API_STYLE=$(get_property "api_style")
+#API_TYPE=$(get_property "api_type")
+#API_EXPOSURE=$(get_property "api_exposure")
+API_STYLE = "rest"
+API_TYPE  = "business"
+API_EXPOSURE = "internal"
+
 
 echo "api_style : ${API_STYLE:-<undefined>}"
 echo "api_type  : ${API_TYPE:-<undefined>}"
