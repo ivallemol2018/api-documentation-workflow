@@ -44,9 +44,9 @@ echo "Procesando repositorio: $REPO"
 #API_STYLE=$(get_property "api_style")
 #API_TYPE=$(get_property "api_type")
 #API_EXPOSURE=$(get_property "api_exposure")
-API_STYLE = "rest"
-API_TYPE  = "business"
-API_EXPOSURE = "internal"
+API_STYLE="rest"
+API_TYPE="business"
+API_EXPOSURE="internal"
 
 
 echo "api_style : ${API_STYLE:-<undefined>}"
